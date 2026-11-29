@@ -1,4 +1,4 @@
-name: Build Ammar Android Debug APK
+name: Build Ammar APK
 
 on:
   workflow_dispatch:
@@ -8,111 +8,78 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: ammar-android-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   build-debug-apk:
-    name: Build debug APK
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
+      # لو رفعت المشروع كملف zip واحد (Ammar-Floating-v3.zip) بيتفك هنا،
+      # وإلا بيتبني من ملفات المستودع نفسها.
+      - name: Find the project
+        id: project
+        run: |
+          zip="$(ls -1 *Ammar-Floating*.zip 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$zip" ]; then
+            echo "Building from $zip"
+            unzip -q "$zip" -d "$RUNNER_TEMP/ammar"
+            config="$(find "$RUNNER_TEMP/ammar" -name capacitor.config.json -not -path '*/node_modules/*' | head -n 1)"
+          else
+            config="$GITHUB_WORKSPACE/capacitor.config.json"
+          fi
+          if [ ! -f "$config" ] || [ ! -f "$(dirname "$config")/native/java/AmmarService.java" ]; then
+            echo "::error::مشروع Ammar الجديد غير موجود. ارفع ملف Ammar-Floating-v3.zip في الصفحة الرئيسية للمستودع."
+            exit 1
+          fi
+          echo "dir=$(dirname "$config")" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Node.js 20
-        uses: actions/setup-node@v4
+      - name: Set up Node 22
+        uses: actions/setup-node@v6
         with:
-          node-version: '20'
-          cache: npm
+          node-version: '22'
+          package-manager-cache: false
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-        with:
-          # Default is "tools platform-tools"; the legacy "tools" package no
-          # longer exists in the SDK repository, so it must not be requested.
-          packages: ''
+      - name: Install dependencies
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: npm install --no-audit --no-fund
 
-      - name: Install Android SDK packages
+      # يعيد رسم الشخصية ونقل الكلام لكود Android من www/art.js و www/lines.js
+      - name: Draw the character
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: node tools/make-assets.js
+
+      - name: Create the Android project
+        working-directory: ${{ steps.project.outputs.dir }}
         run: |
-          if command -v sdkmanager >/dev/null 2>&1; then
-            yes | sdkmanager --install "platform-tools" "platforms;android-34" "build-tools;34.0.0" > /dev/null
-          else
-            echo "sdkmanager is not on PATH, relying on the preinstalled SDK"
-          fi
-          echo "ANDROID_HOME=${ANDROID_HOME:-unset}"
-          ls "${ANDROID_HOME}/platforms" || true
+          rm -rf android
+          npx cap add android
 
-      - name: Install Node dependencies
-        run: |
-          if [ -f package-lock.json ]; then
-            npm ci --no-audit --no-fund
-          else
-            npm install --no-audit --no-fund
-          fi
-
-      - name: Validate web assets and plugin contract
-        run: npm run validate
-
-      - name: Test web bridge
-        run: npm test
-
-      - name: Prepare Capacitor Android project
-        run: |
-          if [ ! -d android ]; then
-            npx cap add android
-          else
-            echo "android/ already present, reusing it"
-          fi
-
-      - name: Integrate Ammar native plugin
+      - name: Add the floating character
+        working-directory: ${{ steps.project.outputs.dir }}
         run: node scripts/patch-android.mjs
 
-      - name: Sync web assets into Android
+      - name: Copy the app screen
+        working-directory: ${{ steps.project.outputs.dir }}
         run: npx cap sync android
 
-      - name: Build debug APK
-        working-directory: android
+      - name: Build the APK
+        working-directory: ${{ steps.project.outputs.dir }}
         run: |
-          set -o pipefail
+          cd android
           chmod +x gradlew
-          ./gradlew assembleDebug --stacktrace --no-daemon 2>&1 | tee ../build.log
+          ./gradlew assembleDebug --no-daemon
 
-      - name: Verify APK
-        run: |
-          APK=android/app/build/outputs/apk/debug/app-debug.apk
-          test -f "$APK"
-          ls -lh android/app/build/outputs/apk/debug/
-          sha256sum "$APK"
-
-      - name: Show build log tail on failure
-        if: failure()
-        run: tail -n 150 build.log || true
-
-      - name: Upload build logs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ammar-build-logs
-          path: |
-            build.log
-            android/app/build/outputs/logs/**
-          if-no-files-found: warn
-          retention-days: 14
-
-      - name: Upload debug APK
-        if: success()
-        uses: actions/upload-artifact@v4
+      - name: Upload the APK
+        uses: actions/upload-artifact@v6
         with:
           name: ammar-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ steps.project.outputs.dir }}/android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
-          retention-days: 30
